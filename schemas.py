@@ -37,6 +37,22 @@ class TokenResponse(BaseModel):
     user: UserOut
 
 
+class ForgotPasswordRequest(BaseModel):
+    identifier: str = Field(max_length=200)          # username or e-mail
+
+
+class ResetPasswordRequest(BaseModel):
+    """Either `token` (the link) or `identifier` + `code` (the 6 digits) - plus the new password."""
+    new_password: str = Field(max_length=200)
+    token: Optional[str] = Field(default=None, max_length=200)
+    identifier: Optional[str] = Field(default=None, max_length=200)
+    code: Optional[str] = Field(default=None, max_length=20)
+
+
+class MessageOut(BaseModel):
+    message: str
+
+
 class ProfileUpdate(BaseModel):
     username: Optional[str] = None
     email: Optional[str] = None
