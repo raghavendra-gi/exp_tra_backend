@@ -1,10 +1,15 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from deps import get_db, get_current_user, CurrentUser
-from security import verify_password, create_access_token
-from schemas import LoginRequest, TokenResponse, UserOut
+import password_reset
+from deps import get_db, get_current_user, CurrentUser, clear_user_cache
+from mailer import send_reset_email, send_password_changed_email
+from security import verify_password, create_access_token, hash_password
+from schemas import (
+    LoginRequest, TokenResponse, UserOut,
+    ForgotPasswordRequest, ResetPasswordRequest, MessageOut,
+)
 import models
 
 router = APIRouter()
@@ -28,3 +33,60 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 @router.get("/me", response_model=UserOut)
 def me(current_user: CurrentUser = Depends(get_current_user)):
     return current_user
+
+
+# ───────── Forgot password: e-mailed 6-digit code AND link ─────────
+# Both public (no sign-in). Failures are always 400, never 401, because the frontend treats
+# any 401 as "session expired" and signs the person out.
+
+@router.post("/forgot-password", response_model=MessageOut)
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """
+    Always answers the same text, whether or not the account exists or has an e-mail address,
+    so this cannot be used to find out which usernames are real.
+    """
+    user = password_reset.find_user(db, payload.identifier)
+    if user and user.email:
+        issued = password_reset.issue(db, user)        # None = asked too often: send nothing
+        if issued:
+            code, link_token = issued
+            # After the response is sent, so the answer is not slowed down by the mail call.
+            background.add_task(send_reset_email, user.email, user.display_name, code, link_token)
+    return MessageOut(message=password_reset.GENERIC_REQUEST_MESSAGE)
+
+
+@router.post("/reset-password", response_model=MessageOut)
+def reset_password(
+    payload: ResetPasswordRequest,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    # Check the password first: a typo here must not use up the person's code.
+    problem = password_reset.password_problem(payload.new_password)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+
+    if payload.token:
+        user = password_reset.claim_with_link(db, payload.token)
+    elif payload.identifier and payload.code:
+        code = "".join(ch for ch in payload.code if ch.isdigit())     # "123 456" and "123-456" work too
+        user = password_reset.claim_with_code(db, payload.identifier, code)
+    else:
+        raise HTTPException(status_code=400, detail="Enter the code from the e-mail, or use the link")
+
+    if not user:
+        raise HTTPException(status_code=400, detail=password_reset.INVALID_MESSAGE)
+
+    # The request is already marked used (not yet saved); save it together with the new password.
+    user.password_hash = hash_password(payload.new_password)
+    password_reset.void_all_for(db, user.id)
+    db.commit()
+    clear_user_cache()
+
+    if user.email:
+        background.add_task(send_password_changed_email, user.email, user.display_name)
+    return MessageOut(message="Password updated. You can now sign in with the new password.")

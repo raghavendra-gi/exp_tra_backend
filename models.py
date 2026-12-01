@@ -151,6 +151,23 @@ class TripTracking(Base):
     decided_at = Column(DateTime, nullable=False, default=utcnow)
 
 
+class PasswordResetToken(Base):
+    """
+    One "forgot password" request. The e-mail carries a 6-digit code AND a link token; only keyed
+    hashes of them are stored (see password_reset.py). Using either one cancels the other.
+    """
+    __tablename__ = "password_reset_tokens"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    code_hash = Column(String(64), nullable=False)
+    link_hash = Column(String(64), nullable=False, unique=True, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")   # wrong-code tries so far
+    used_at = Column(DateTime, nullable=True)                                    # set when used OR replaced
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+
+
 EXTRA_INDEXES = [
     Index("ix_expenses_created_date", Expense.created_date),
     Index("ix_expenses_employee_created", Expense.employee_id, Expense.created_date),

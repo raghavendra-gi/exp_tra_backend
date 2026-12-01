@@ -49,6 +49,16 @@ class Settings:
     # Live trip tracking: GPS points older than this many days are deleted at start-up.
     tracking_retention_days: int = int(os.getenv("TRACKING_RETENTION_DAYS", "60"))
 
+    # Password reset by e-mail. Mail goes out through Brevo's HTTPS API, because Render's free
+    # plan blocks SMTP. Set these in app/.env locally and under Environment on Render.
+    mail_api_key: str = os.getenv("MAIL_API_KEY", "").strip()
+    mail_from: str = os.getenv("MAIL_FROM", "").strip()                       # a sender verified in Brevo
+    mail_from_name: str = os.getenv("MAIL_FROM_NAME", "").strip() or "Expense Tracker"
+    # Address of the web app, used for the link in the e-mail. No trailing slash.
+    frontend_url: str = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+    # How long a reset code / link works.
+    reset_expire_minutes: int = int(os.getenv("RESET_EXPIRE_MINUTES", "15"))
+
 
 settings = Settings()
 
@@ -63,5 +73,6 @@ if settings.secret_key == "dev-secret-change-me" or len(settings.secret_key) < 3
 # Shows up in the Render "Logs" tab, so a CORS problem is easy to diagnose.
 print(f"[config] CORS exact origins: {settings.cors_origins}")
 print(f"[config] CORS origin regex : {settings.cors_origin_regex}")
+print(f"[config] password-reset mail: {'ready' if settings.mail_api_key and settings.mail_from else 'NOT configured (set MAIL_API_KEY and MAIL_FROM)'}")
 
 os.makedirs(settings.storage_dir, exist_ok=True)
