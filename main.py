@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 
 from database import SessionLocal
+import password_reset
 from deps import clear_user_cache
 from migrate import run_migrations
 from routers import auth, users, expenses, files, tracking
@@ -26,6 +27,7 @@ async def lifespan(app: FastAPI):
     try:
         seed_users(db)                      # creates head/hr/emp1-3 once
         tracking.purge_old_pings(db)        # drop GPS points past the retention period
+        password_reset.purge_old_tokens(db) # drop reset requests older than a day
     finally:
         db.close()
     yield
