@@ -58,6 +58,13 @@ def password_problem(password: str) -> Optional[str]:
     return None
 
 
+def mask_identifier(value: Optional[str]) -> str:
+    """For the server log only: 'raghavendra@gmail.com' -> 'ra***@gmail.com', 'emp1' -> 'em***'."""
+    name, at, domain = (value or "").strip().partition("@")
+    shown = name[:2] if len(name) > 2 else name[:1]
+    return f"{shown}***{at}{domain}"
+
+
 def find_user(db: Session, identifier: Optional[str]) -> Optional[models.User]:
     """Username first, then e-mail; letter case ignored (login ignores it too)."""
     ident = (identifier or "").strip().lower()
