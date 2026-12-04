@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -11,6 +13,8 @@ from schemas import (
     ForgotPasswordRequest, ResetPasswordRequest, MessageOut,
 )
 import models
+
+log = logging.getLogger("uvicorn.error")
 
 router = APIRouter()
 
@@ -50,10 +54,21 @@ def forgot_password(
     so this cannot be used to find out which usernames are real.
     """
     user = password_reset.find_user(db, payload.identifier)
-    if user and user.email:
+    # The person always gets the same answer. The REASON nothing was sent goes to the server log only
+    # (masked, never the code), so whoever runs the server can find out why an e-mail did not arrive.
+    if not user:
+        log.info("[reset] request for '%s': no account has that username or e-mail - nothing sent",
+                 password_reset.mask_identifier(payload.identifier))
+    elif not user.email:
+        log.info("[reset] request for account #%s: the account has no e-mail address saved - nothing sent", user.id)
+    else:
         issued = password_reset.issue(db, user)        # None = asked too often: send nothing
-        if issued:
+        if not issued:
+            log.info("[reset] account #%s: asked too often (one e-mail per %s s, at most %s per hour) - nothing sent",
+                     user.id, password_reset.RESEND_COOLDOWN_SECONDS, password_reset.MAX_REQUESTS_PER_HOUR)
+        else:
             code, link_token = issued
+            log.info("[reset] account #%s: code created, e-mailing %s", user.id, password_reset.mask_identifier(user.email))
             # After the response is sent, so the answer is not slowed down by the mail call.
             background.add_task(send_reset_email, user.email, user.display_name, code, link_token)
     return MessageOut(message=password_reset.GENERIC_REQUEST_MESSAGE)
