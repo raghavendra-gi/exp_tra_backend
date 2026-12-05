@@ -7,7 +7,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import asc, desc, insert, select, update
+from sqlalchemy import asc, desc, func, insert, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from deps import get_db, get_current_user, require_approver, require_accounts, CurrentUser, APPROVER_ROLES
@@ -82,6 +82,28 @@ def _history_by_expense(db: Session, ids) -> dict:
     return out
 
 
+def _employee_numbers(db: Session, employee_ids) -> dict:
+    """
+    {expense id: that employee's own running number}: 1 for their oldest request, 2 for the next, and so on.
+
+    Employees see this number instead of the shared database id, whose gaps come from everybody else's
+    requests. It is counted over ALL of the employee's requests (never just the rows in one list), so
+    filtering by status or type does not change a number. When a request is deleted or rejected-and-removed
+    the numbers after it close up, so the list always reads 1..N. The shared id is unchanged and is
+    what approvers see.
+    """
+    ids = {i for i in employee_ids if i}
+    if not ids:
+        return {}
+    n = func.row_number().over(partition_by=E.employee_id, order_by=E.id)
+    sub = select(E.id.label("id"), n.label("n")).where(E.employee_id.in_(ids)).subquery()
+    return dict(db.execute(select(sub.c.id, sub.c.n)).all())
+
+
+def _number_of(db: Session, e) -> Optional[int]:
+    return _employee_numbers(db, [e.employee_id]).get(e.id)
+
+
 def _attach_pending_files(db: Session, expense: models.Expense, data: dict):
     """Link file ids (uploaded earlier via /api/files/upload) to this expense."""
     ids = []
@@ -137,6 +159,7 @@ def list_expenses(
 
     rows = db.execute(stmt).all()
     history = _history_by_expense(db, [r.id for r in rows])
+    numbers = _employee_numbers(db, {r.employee_id for r in rows})
 
     # Rows saved before migration 0003 ran have no data_lite yet: strip them here.
     missing = [r.id for r in rows if lite and r.lite_missing]
@@ -145,7 +168,7 @@ def list_expenses(
     out = []
     for r in rows:
         data = strip_file_payloads(full[r.id]) if r.id in full else r.payload
-        out.append(expense_dict(r, _for_user(current_user, data), history.get(r.id, ())))
+        out.append(expense_dict(r, _for_user(current_user, data), history.get(r.id, ()), numbers.get(r.id)))
     return json_response(out, request)
 
 
@@ -359,7 +382,8 @@ def get_expense(
     if not row:
         raise HTTPException(status_code=404, detail="Expense not found")
     history = _history_by_expense(db, [row.id])
-    return json_response(expense_dict(row, _for_user(current_user, row.payload), history.get(row.id, ())), request)
+    emp_no = _employee_numbers(db, [row.employee_id]).get(row.id)
+    return json_response(expense_dict(row, _for_user(current_user, row.payload), history.get(row.id, ()), emp_no), request)
 
 
 def _load_for_update(db: Session, expense_id: int) -> models.Expense:
@@ -438,7 +462,7 @@ def create_expense(
     db.add(expense)
     db.commit()            # objects stay loaded after commit (expire_on_commit=False): no re-read
     _attach_pending_files(db, expense, payload.data)
-    return json_response(expense_from_orm(expense))
+    return json_response(expense_from_orm(expense, _number_of(db, expense)))
 
 
 @router.put("/{expense_id}", response_model=ExpenseOut)
@@ -491,7 +515,7 @@ def update_expense(
 
     db.commit()
     _attach_pending_files(db, e, payload.data)
-    return json_response(expense_from_orm(e))
+    return json_response(expense_from_orm(e, _number_of(db, e)))
 
 
 def _decision_values(user: models.User, status: str, comment: str, now) -> dict:
@@ -529,7 +553,7 @@ def decide_expense(
     _push_history(e, current_user.display_name, f"{payload.status} by {current_user.role}", comment, at=now)
 
     db.commit()
-    out = expense_from_orm(e)
+    out = expense_from_orm(e, _number_of(db, e))
     out["data"] = _for_user(current_user, out["data"])
     return json_response(out)
 
@@ -563,7 +587,7 @@ def raise_query(
     _push_history(e, current_user.display_name, f"Query raised by {current_user.role}", comment, at=now)
 
     db.commit()
-    out = expense_from_orm(e)
+    out = expense_from_orm(e, _number_of(db, e))
     out["data"] = _for_user(current_user, out["data"])
     return json_response(out)
 

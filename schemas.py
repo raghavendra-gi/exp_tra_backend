@@ -140,6 +140,7 @@ class ExpenseOut(BaseModel):
     decided_date: Optional[UTCDateTime]
     rejection_reason: Optional[str]
     history: List[ExpenseHistoryOut] = []
+    emp_no: Optional[int] = None        # the employee's own running number (1, 2, 3 ...)
 
     class Config:
         from_attributes = True

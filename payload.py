@@ -46,8 +46,12 @@ def history_dict(h) -> dict:
     return {"id": h.id, "at": h.at, "by": h.by, "action": h.action, "note": h.note}
 
 
-def expense_dict(e, data, history: Iterable) -> dict:
-    """`e` is an Expense or a row with the same attribute names."""
+def expense_dict(e, data, history: Iterable, emp_no=None) -> dict:
+    """
+    `e` is an Expense or a row with the same attribute names.
+    `emp_no` is the employee's OWN running number for this request (1, 2, 3 ...): what an employee sees
+    instead of the shared database id (see routers/expenses.py `_employee_numbers`).
+    """
     return {
         "id": e.id,
         "employee_id": e.employee_id,
@@ -62,12 +66,13 @@ def expense_dict(e, data, history: Iterable) -> dict:
         "decided_date": e.decided_date,
         "rejection_reason": e.rejection_reason,
         "history": list(history),
+        "emp_no": emp_no,
     }
 
 
-def expense_from_orm(e) -> dict:
+def expense_from_orm(e, emp_no=None) -> dict:
     """Full expense (with attachments) from a loaded Expense object."""
-    return expense_dict(e, e.data, (history_dict(h) for h in e.history))
+    return expense_dict(e, e.data, (history_dict(h) for h in e.history), emp_no)
 
 
 def json_response(content, request: Optional[Request] = None, status_code: int = 200) -> Response:
