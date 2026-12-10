@@ -15,6 +15,14 @@ Consent
   Nothing is tracked until the employee agrees FOR THAT TRIP. The choice is stored on the server (trip_tracking),
   so Accounts only ever see trips that were allowed, and points for any other trip are refused.
 
+One trip at a time
+  A phone is in one place, so only ONE of a person's trips is tracked at a time: the one they answered for last.
+  Answering for a trip (yes or no) switches tracking off for that person's other In Progress trips (each trip's history
+  says so), so an old trip that was never ended cannot receive a copy of every point of the new one. Points sent for a
+  switched-off trip are refused, the live list shows only the current trip of each person, and /active tells the phone
+  which trip to track. (Trips that were allowed before this rule existed fix themselves the first time the phone sends
+  points for the older one.)
+
 Design notes
   * Points are batched by the phone, so one request carries many points (max 200).
   * The phone may be offline for a while and send old points later. Points are accepted
@@ -74,6 +82,7 @@ TRACKING_STARTED_ACTION = "Live location tracking started"
 TRACKING_ALLOWED_ACTION = "Live location tracking allowed by the employee"
 TRACKING_DECLINED_ACTION = "Live location tracking declined by the employee"
 NOT_ALLOWED_DETAIL = "Live tracking is not allowed for this trip"
+TRACKING_MOVED_ACTION = "Live location tracking stopped: tracking moved to trip #{n}"
 
 MAX_BATCH = 200                                    # points per request
 MAX_ACCURACY_M = 1000                              # worse fixes are cell-tower guesses: ignore
@@ -144,6 +153,30 @@ class PingBatch(BaseModel):
 
 # ───────────────────────── employee side ─────────────────────────
 
+def _other_tracked_trips(db: Session, keep: "models.Expense"):
+    """The same person's OTHER In Progress trips that are currently allowed for tracking (rows of trip_tracking)."""
+    return (db.query(T).join(E, E.id == T.expense_id)
+            .filter(E.employee_id == keep.employee_id, E.status == "In Progress", E.type.in_(TRACKED_TYPES),
+                    T.allowed.is_(True), E.id != keep.id).all())
+
+
+def _switch_off_tracking(db: Session, rows, current_id: int, by: str, now: datetime) -> list[int]:
+    """Stop tracking the given trips (their route so far stays) and say why in each trip's history. Caller commits."""
+    for row in rows:
+        row.allowed, row.decided_at = False, now
+        db.add(H(expense_id=row.expense_id, by=by, at=now, action=TRACKING_MOVED_ACTION.format(n=current_id)))
+    return [row.expense_id for row in rows]
+
+
+def _newer_tracked_trip(db: Session, e: "models.Expense") -> Optional[int]:
+    """Id of a NEWER In Progress trip of the same person that is allowed for tracking (then `e` is no longer the current one)."""
+    row = (db.query(E.id).join(T, T.expense_id == E.id)
+           .filter(E.employee_id == e.employee_id, E.status == "In Progress", E.type.in_(TRACKED_TYPES),
+                   T.allowed.is_(True), E.id > e.id)
+           .order_by(E.id.desc()).first())
+    return row[0] if row else None
+
+
 def _is_allowed(db: Session, expense_id: int) -> bool:
     row = db.query(T.allowed).filter(T.expense_id == expense_id).first()
     return bool(row and row[0])
@@ -172,6 +205,8 @@ def set_consent(
     if changed:                      # an audit line in the trip's history, visible to Accounts
         db.add(H(expense_id=e.id, by=user.display_name, at=now,
                  action=TRACKING_ALLOWED_ACTION if payload.allowed else TRACKING_DECLINED_ACTION))
+    # One trip at a time: the trip answered for now is the current one, the person's other trips stop being tracked.
+    _switch_off_tracking(db, _other_tracked_trips(db, e), e.id, user.display_name, now)
     db.commit()
     return {"expense_id": e.id, "allowed": payload.allowed}
 
@@ -191,6 +226,15 @@ def upload_pings(
 
     now = utcnow()
     in_progress = e.status == "In Progress"
+    if in_progress:
+        newer = _newer_tracked_trip(db, e)
+        if newer is not None:
+            # A newer trip is the current one. Switch this one off for good (trips allowed before the one-at-a-time rule
+            # existed fix themselves here) and refuse the points: the phone stops sending for this trip.
+            row = db.get(T, e.id)
+            _switch_off_tracking(db, [row], newer, user.display_name, now)
+            db.commit()
+            raise HTTPException(status_code=403, detail=NOT_ALLOWED_DETAIL)
     if in_progress:
         window_end = now + CLOCK_SKEW
     else:
@@ -245,8 +289,12 @@ def my_active_trips(
             .outerjoin(T, T.expense_id == E.id)
             .filter(E.employee_id == user.username, E.status == "In Progress", E.type.in_(TRACKED_TYPES))
             .order_by(E.created_date.desc()).all())
-    # tracking: true = allowed, false = declined, null = not answered yet
-    return {"trips": [{"id": r.id, "type": r.type, "started_at": _iso(r.created_date), "tracking": r.allowed}
+    # tracking: true = this trip is tracked, false = declined or switched off, null = not answered yet.
+    # Only the newest allowed trip is tracked; an older one that is still marked allowed (from before the one-at-a-time
+    # rule) reads false, so no phone sends points for it.
+    current = max((r.id for r in rows if r.allowed is True), default=None)
+    return {"trips": [{"id": r.id, "type": r.type, "started_at": _iso(r.created_date),
+                       "tracking": False if (r.allowed is True and r.id != current) else r.allowed}
                       for r in rows]}
 
 
@@ -267,6 +315,11 @@ def live(
              .join(T, T.expense_id == E.id)
              .filter(E.status == "In Progress", E.type.in_(TRACKED_TYPES), T.allowed.is_(True))
              .order_by(E.created_date.desc()).all())
+    # One trip per person: if several are still marked allowed (from before the one-at-a-time rule), show the newest only.
+    newest: dict[str, int] = {}
+    for t in trips:
+        newest[t.employee_id] = max(newest.get(t.employee_id, 0), t.id)
+    trips = [t for t in trips if t.id == newest[t.employee_id]]
     ids = [t.id for t in trips]
     not_sharing = in_progress.count() - len(ids)
 
